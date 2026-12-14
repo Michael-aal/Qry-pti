@@ -3,8 +3,12 @@ name: QRY-PTI Android APK
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-apk:
+    name: Build signed Android APK
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -16,40 +20,73 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: mobile/package.json
 
       - name: Install dependencies
         run: npm install --package-lock=false
 
-      - name: Align Expo dependencies
+      - name: Align and validate Expo dependencies
         run: |
           npx expo install --fix
           npx expo install --check
-
-      - name: Setup Expo/EAS
-        run: npm install --global eas-cli
-
-      - name: Validate Expo configuration
-        run: |
-          echo "--- eas.json ---"
-          cat eas.json
-          echo "--- Expo config ---"
           npx expo config --json --type public
 
-      - name: Build APK
+      - name: Setup EAS CLI
+        run: npm install --global eas-cli
+
+      - name: Validate build credentials
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           EAS_PROJECT_ID: ${{ secrets.EAS_PROJECT_ID }}
         run: |
-          if [ -z "$EAS_PROJECT_ID" ]; then
-            echo "Missing GitHub secret EAS_PROJECT_ID."
-            echo "Create/link the QRY-PTI project in Expo first, then add its project ID as EAS_PROJECT_ID."
-            exit 1
-          fi
-          eas init --id "$EAS_PROJECT_ID" --force --non-interactive
-          eas build --platform android --profile preview --non-interactive
+          test -n "$EXPO_TOKEN" || { echo "::error::Missing EXPO_TOKEN repository secret."; exit 1; }
+          test -n "$EAS_PROJECT_ID" || { echo "::error::Missing EAS_PROJECT_ID repository secret."; exit 1; }
+          eas whoami
 
-      - name: Build instructions
-        run: echo "EAS submitted the APK build. Download the generated artifact from the Expo build page."
+      - name: Link Expo project
+        env:
+          EAS_PROJECT_ID: ${{ secrets.EAS_PROJECT_ID }}
+        run: eas init --id "$EAS_PROJECT_ID" --force --non-interactive
+
+      - name: Build APK on EAS
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: eas build --platform android --profile preview --non-interactive --wait
+
+      - name: Download finished APK
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          BUILD_JSON="$(eas build:list --platform android --status finished --limit 1 --json --non-interactive)"
+          BUILD_ID="$(printf '%s' "$BUILD_JSON" | node -e '
+            let s = "";
+            process.stdin.on("data", d => s += d);
+            process.stdin.on("end", () => {
+              const data = JSON.parse(s);
+              const builds = Array.isArray(data) ? data : (data.builds || []);
+              if (!builds.length || !builds[0].id) {
+                console.error("No completed Android build was returned.");
+                process.exit(1);
+              }
+              process.stdout.write(builds[0].id);
+            });
+          ')"
+          echo "Downloading EAS build $BUILD_ID"
+          eas build:download --build-id "$BUILD_ID" --non-interactive
+          APK="$(find . -maxdepth 3 -type f -name '*.apk' -print -quit)"
+          test -n "$APK" || { echo "::error::EAS did not produce a downloadable APK file."; exit 1; }
+          mkdir -p ../artifacts
+          cp "$APK" ../artifacts/QRY-PTI-Android.apk
+          sha256sum ../artifacts/QRY-PTI-Android.apk | tee ../artifacts/SHA256SUMS.txt
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: qrypti-android-apk
+          path: |
+            artifacts/QRY-PTI-Android.apk
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
